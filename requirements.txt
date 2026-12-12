@@ -1,2 +1,3 @@
 freqtrade==2026.11
 pytest
+pyyaml  # only for the comparison test with halal-crypto-backtest
