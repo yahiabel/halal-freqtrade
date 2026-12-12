@@ -1,0 +1,20 @@
+# private settings (API keys) - never commit
+user_data/config.private.json
+.env
+
+# downloaded data and results
+user_data/data/
+user_data/backtest_results/
+user_data/hyperopt_results/
+user_data/logs/
+user_data/plot/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# python
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+.idea/
