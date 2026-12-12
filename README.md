@@ -83,13 +83,21 @@ the strategy makes money.
 
 ## Differences from the original engine
 
+**Fixed 12 Dec 2026** after comparing both engines trade by trade on real Binance data (2024 to
+Dec 2026): (1) Freqtrade retried a blocked signal for the whole 4-hour candle and entered late
+when a slot freed up (9 extra trades, -258 USDT, which also pushed out trades the original
+took); entries now happen only at the signal close. (2) The daily/weekly loss limit counted the
+whole loss of trades opened before the day started, so it blocked entries the original allowed;
+it now marks equity from the day/week start like the original. Position size now also counts
+open trades' unrealized profit.
+
 | | Original (`cryptobt`) | Freqtrade port |
 |---|---|---|
 | Slippage | 0.05% majors / 0.10% others per fill | No slippage model; covered by a higher fee (0.19% per side, 0.38% stress) |
-| Entry fill | Limit at close + 0.05%, valid 2 candles of 15 min | Same limit, 30-minute timeout; backtests use 15-minute candles (`--timeframe-detail 15m`) |
+| Entry fill | Limit at close + 0.05%, valid 2 candles of 15 min | Same limit, 30-minute timeout, placed only at the signal close; backtests use 15-minute candles (`--timeframe-detail 15m`) |
 | Trailing-stop exit at a gap | Fills at the open | Same in backtest; live, the stop-loss-limit order on Binance may not fill on a big gap (Freqtrade then sells at market) |
-| Daily / weekly loss limit | Equity marked every 15 min; once hit, no entries for the rest of the day/week | Checked only when a new entry comes up: closed-trade profit since the day/week start plus open trades' current profit |
-| Position size | Uses marked-to-market equity | Uses Freqtrade's wallet total plus open stakes at cost (unrealized profit not included) |
+| Daily / weekly loss limit | Equity marked every 15 min; once hit, no entries for the rest of the day/week | Same rule, but equity marked at each 4-hour close (and at each entry), so a dip that recovers within 4 hours is missed |
+| Position size | Uses marked-to-market equity | Same, with open trades marked at the last 4-hour close |
 | Regime-flip exit | Checked every 15 min (regime only changes at the daily close) | Checked every 4 hours; same result |
 | Stop on exchange | n/a (simulation) | Live: stop-loss-limit on Binance, moved up as the trail rises |
 

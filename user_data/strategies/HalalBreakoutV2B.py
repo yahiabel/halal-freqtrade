@@ -67,6 +67,7 @@ MIN_ORDER_USDT = 10
 
 BTC_PAIR = "BTC/USDT"
 BAR = timedelta(hours=4)
+ENTRY_WINDOW = timedelta(minutes=15)   # orders only at the signal close, like the original
 STOP_EXIT_REASONS = {"stop_loss", "stoploss_on_exchange", "trailing_stop_loss"}
 
 
@@ -252,7 +253,7 @@ class HalalBreakoutV2B(IStrategy):
         stop = float(last["stop_level"])
         if not (stop < limit):
             return 0
-        equity = self.wallets.get_total_stake_amount()
+        equity = self._equity(Trade.get_open_trades())
         stake_risk = equity * RISK_PER_TRADE / (limit - stop) * limit
         stake_cap = equity * MAX_POSITION_PCT
         stake = min(stake_risk, stake_cap, max_stake)
@@ -263,6 +264,12 @@ class HalalBreakoutV2B(IStrategy):
     def confirm_trade_entry(self, pair: str, order_type: str, amount: float, rate: float,
                             time_in_force: str, current_time: datetime, entry_tag: str | None,
                             side: str, **kwargs) -> bool:
+        # the order goes in at the signal close only. Without this, Freqtrade keeps retrying a
+        # blocked signal for the whole 4-hour candle and enters late when a slot frees up.
+        signal_close = self._df(pair).iloc[-1]["date"] + BAR
+        if current_time - signal_close >= ENTRY_WINDOW:
+            return False
+
         open_trades = Trade.get_open_trades()
         held = [t.pair for t in open_trades]
 
@@ -280,24 +287,63 @@ class HalalBreakoutV2B(IStrategy):
                 return False
 
         # daily / weekly loss limits (UTC day, ISO week)
+        return not self._loss_limit_blocked(current_time, open_trades)
+
+    # ------------------------------------------------------------ loss limits
+    def _price(self, pair: str, at: datetime | None = None) -> float | None:
+        """Close of the last 4-hour candle (closed by `at`, if given)."""
+        df = self._df(pair)
+        if at is not None:
+            df = df[df["date"] + BAR <= at]
+        return float(df.iloc[-1]["close"]) if len(df) else None
+
+    def _profit_at(self, trade: Trade, price: float | None) -> float:
+        return trade.calc_profit(price) if price and trade.amount else 0.0
+
+    def _equity(self, open_trades) -> float:
+        """Account value with open trades marked at the last 4-hour close."""
+        return self.wallets.get_total_stake_amount() + sum(
+            self._profit_at(t, self._price(t.pair)) for t in open_trades)
+
+    def _pnl_since(self, start: datetime, open_trades, closed) -> float:
+        """Change in account value since `start`, marking trades open at `start` from that price."""
+        pnl = 0.0
+        for t in closed:
+            if t.close_date_utc is None or t.close_date_utc < start:
+                continue
+            pnl += t.close_profit_abs or 0.0
+            if t.open_date_utc < start:
+                pnl -= self._profit_at(t, self._price(t.pair, start))
+        for t in open_trades:
+            pnl += self._profit_at(t, self._price(t.pair))
+            if t.open_date_utc < start:
+                pnl -= self._profit_at(t, self._price(t.pair, start))
+        return pnl
+
+    def _loss_limit_blocked(self, current_time: datetime, open_trades=None) -> bool:
+        """Like the original: once the day (week) is down 1.5% (4%) from its start, no new
+        entries for the rest of that UTC day (ISO week), even if the account recovers."""
         now = current_time.astimezone(timezone.utc)
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         week_start = day_start - timedelta(days=now.weekday())
-        unrealized = 0.0
-        for t in open_trades:
-            df = self._df(t.pair)
-            if len(df):
-                unrealized += t.calc_profit(float(df.iloc[-1]["close"]))
-        all_closed = Trade.get_trades_proxy(is_open=False)
-        equity = self.wallets.get_total_stake_amount() + unrealized
-        for start, limit in ((day_start, DAILY_LOSS_LIMIT), (week_start, WEEKLY_LOSS_LIMIT)):
-            realized = sum(t.close_profit_abs or 0.0 for t in all_closed
-                           if t.close_date_utc and t.close_date_utc >= start)
-            pnl = realized + unrealized
+        blocked = getattr(self, "_blocked", {})
+        self._blocked = blocked
+        if blocked.get("day") == day_start or blocked.get("week") == week_start:
+            return True
+        if open_trades is None:
+            open_trades = Trade.get_open_trades()
+        closed = [t for t in Trade.get_trades_proxy(is_open=False)
+                  if t.close_date_utc and t.close_date_utc >= week_start]
+        if not open_trades and not closed:
+            return False
+        equity = self._equity(open_trades)
+        for key, start, limit in (("day", day_start, DAILY_LOSS_LIMIT),
+                                  ("week", week_start, WEEKLY_LOSS_LIMIT)):
+            pnl = self._pnl_since(start, open_trades, closed)
             ref = equity - pnl
             if ref > 0 and pnl <= -limit * ref:
-                return False
-        return True
+                blocked[key] = start
+        return blocked.get("day") == day_start or blocked.get("week") == week_start
 
     # ------------------------------------------------------------ exits
     def custom_stoploss(self, pair: str, trade: Trade, current_time: datetime, current_rate: float,
@@ -312,7 +358,12 @@ class HalalBreakoutV2B(IStrategy):
 
     def custom_exit(self, pair: str, trade: Trade, current_time: datetime, current_rate: float,
                     current_profit: float, **kwargs) -> str | None:
-        state = self._trade_state(trade, self._df(pair))
+        df = self._df(pair)
+        # check the loss limits at every 4-hour close while trades are open
+        if len(df) and getattr(self, "_last_limit_check", None) != df.iloc[-1]["date"]:
+            self._last_limit_check = df.iloc[-1]["date"]
+            self._loss_limit_blocked(current_time)
+        state = self._trade_state(trade, df)
         if state is None:
             return None
         held = current_time - trade.open_date_utc
